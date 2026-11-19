@@ -2651,6 +2651,33 @@ def submission_restart_flow(
     # puede existir un flujo detenido.
     # --------------------------------------------------------
 
+    # Restart flow es una operación administrativa sobre lotes pausados.
+    # Nunca debe cambiar el estado de un worker activo.
+    if batch.status != ClientSubmissionBatch.Status.PAUSED:
+        return JsonResponse(
+            {
+                "ok": False,
+                "error": (
+                    "Pause the batch before restarting a project."
+                ),
+            },
+            status=409,
+        )
+
+    # Una confirmación real del navegador significa que Smartsheet
+    # ya recibió el envío, aunque el estado esté desactualizado.
+    if submission.browser_confirmation_received:
+        return JsonResponse(
+            {
+                "ok": False,
+                "error": (
+                    "Smartsheet has already confirmed this submission. "
+                    "Restart flow is not allowed."
+                ),
+            },
+            status=409,
+        )
+
     restartable_statuses = {
         ClientSubmission.Status.AWAITING_VERIFICATION,
         ClientSubmission.Status.FAILED,
@@ -2694,11 +2721,14 @@ def submission_restart_flow(
 
     active_submission_statuses = {
         "preparing_client_submission",
-        "awaiting_verification",
         "submitting_to_client",
         "awaiting_email_confirmation",
     }
 
+    # Una verificación pendiente no representa por sí sola
+    # una ejecución activa del worker.
+    # En un lote pausado, otros proyectos pueden permanecer
+    # esperando verificación sin impedir un reinicio individual.
     other_active_submission = (
         ClientSubmission.objects.select_for_update()
         .filter(
@@ -2758,9 +2788,12 @@ def submission_restart_flow(
 
     now = timezone.now()
 
-    batch.status = ClientSubmissionBatch.Status.PENDING
+    # Restart flow prepara el proyecto para un nuevo envío.
+    # No inicia automáticamente el procesamiento.
+    batch.status = ClientSubmissionBatch.Status.PAUSED
     batch.current_submission = None
-    batch.paused_at = None
+    batch.worker_identifier = ""
+
     batch.finished_at = None
     batch.last_activity_at = now
 
@@ -2768,7 +2801,7 @@ def submission_restart_flow(
         update_fields=[
             "status",
             "current_submission",
-            "paused_at",
+            "worker_identifier",
             "finished_at",
             "last_activity_at",
             "updated_at",
