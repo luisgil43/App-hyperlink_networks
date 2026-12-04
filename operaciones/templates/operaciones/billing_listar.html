@@ -4880,13 +4880,9 @@ if(legacyInput && !legacyInput.classList.contains("hidden")){
     }
 
     try{
-      const data = await saveProjectWeek(url, value);
-      toView(id, data.semana_pago_proyectada || value);
-
-      const tr = input.closest('tr[data-row="main"]');
-      if(tr) tr.dataset.week = (data.semana_pago_proyectada || value).toLowerCase();
-
-      toast('Saved.', 'success');
+      await saveProjectWeek(url, value);
+      // Reload the saved week and the per-technician payment rows together.
+      window.location.reload();
     }catch(err){
       toast(err.message || 'Save failed', 'error');
       input.focus();
