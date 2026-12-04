@@ -10,6 +10,7 @@ from django.views.decorators.csrf import csrf_protect
 from django.views.decorators.http import require_POST
 
 from operaciones.models import SesionBilling
+from operaciones.services.billing_execution_week import update_billing_execution_date
 
 from .models import RealPlanProjectState, RealPlanUserPreference
 from .real_plan_forms import RealPlanBoardFilterForm
@@ -608,20 +609,10 @@ def real_plan_move_project(
         )
 
         if previous_date != target_date:
-            moved_session.creado_en = _set_session_date(
+            update_billing_execution_date(
                 moved_session,
+                _set_session_date(moved_session, target_date),
                 target_date,
-            )
-
-            iso_year, iso_week, _iso_weekday = target_date.isocalendar()
-
-            moved_session.semana_pago_proyectada = f"{iso_year}-W{iso_week:02d}"
-
-            moved_session.save(
-                update_fields=[
-                    "creado_en",
-                    "semana_pago_proyectada",
-                ]
             )
 
         _save_positions(

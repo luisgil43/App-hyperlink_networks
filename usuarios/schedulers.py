@@ -13,6 +13,7 @@ from django.utils.text import slugify
 
 from operaciones.models import (EvidenciaFotoBilling, ReporteFotograficoJob,
                                 SesionBilling)
+from operaciones.services.billing_execution_week import update_billing_execution_date
 from planificacion.models import RealPlanDailyRollover
 
 # ============================================================
@@ -150,18 +151,10 @@ def _real_plan_rollover_dates(
             if session_date > source_date:
                 continue
 
-            session.creado_en = _real_plan_set_local_date(
+            update_billing_execution_date(
                 session,
+                _real_plan_set_local_date(session, target_date),
                 target_date,
-            )
-
-            session.semana_pago_proyectada = target_week
-
-            session.save(
-                update_fields=[
-                    "creado_en",
-                    "semana_pago_proyectada",
-                ]
             )
 
             moved_count += 1
