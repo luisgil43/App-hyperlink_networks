@@ -9,6 +9,7 @@ from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
 from django.db import transaction
+from django.db.models import Q
 from django.http import Http404, HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -17,7 +18,8 @@ from django.views.decorators.http import require_GET, require_POST
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
-from client_submissions.models import (ClientSubmission, ClientSubmissionBatch,
+from client_submissions.models import (ClientSubmission, ClientSubmissionAttempt,
+                                       ClientSubmissionBatch,
                                        ClientSubmissionEvent)
 from client_submissions.services.billing_mapper import (
     build_billing_submission_snapshot, normalize_job_code)
@@ -2597,36 +2599,19 @@ def submission_restart_flow(
     request: HttpRequest,
     public_id,
 ) -> JsonResponse:
-    """
-    Reinicia de forma segura una submission que quedó detenida
-    durante el flujo de Client Submission.
+    """Reset one project and reopen a finished batch for processing."""
+    _assert_manage_permission(request)
 
-    Esta acción:
-
-    - Nunca permite reiniciar SENT_TO_CLIENT.
-    - Nunca toca otras submissions del Batch.
-    - Impide reiniciar si existe otro proyecto actualmente
-      en un estado operativo.
-    - Usa reset_for_retry() para limpiar correctamente
-      timestamps, errores y estado del navegador.
-    - Devuelve el Batch a PENDING para que el worker
-      pueda recoger nuevamente el proyecto.
-    """
-
-    _assert_manage_permission(
-        request,
+    submission_ref = get_object_or_404(
+        ClientSubmission.objects.only("id", "batch_id"), public_id=public_id
     )
-
-    submission = get_object_or_404(
-        ClientSubmission.objects.select_for_update().select_related(
-            "batch",
-            "billing_session",
-        ),
-        public_id=public_id,
-    )
-
     batch = ClientSubmissionBatch.objects.select_for_update().get(
-        pk=submission.batch_id,
+        pk=submission_ref.batch_id
+    )
+    submission = get_object_or_404(
+        ClientSubmission.objects.select_for_update(),
+        pk=submission_ref.pk,
+        batch=batch,
     )
 
     # --------------------------------------------------------
@@ -2646,35 +2631,41 @@ def submission_restart_flow(
             status=409,
         )
 
-    # --------------------------------------------------------
-    # Solo permitimos recuperación de estados donde realmente
-    # puede existir un flujo detenido.
-    # --------------------------------------------------------
+    finished_with_errors = (
+        batch.status == ClientSubmissionBatch.Status.COMPLETED_WITH_ERRORS
+    )
+    if batch.status != ClientSubmissionBatch.Status.PAUSED and not finished_with_errors:
+        return JsonResponse(
+            {"ok": False, "error": "Pause the batch before restarting a project."},
+            status=409,
+        )
 
-    # Restart flow es una operación administrativa sobre lotes pausados.
-    # Nunca debe cambiar el estado de un worker activo.
-    if batch.status != ClientSubmissionBatch.Status.PAUSED:
+    if any((
+        submission.submit_clicked_at,
+        submission.submitted_at,
+        submission.browser_confirmation_received,
+        submission.browser_confirmation_at,
+        submission.email_confirmation_received,
+        submission.email_confirmation_at,
+    )) or submission.attempts.filter(
+        Q(result=ClientSubmissionAttempt.Result.BROWSER_CONFIRMED)
+        | Q(error_details__submit_clicked=True)
+    ).exists():
         return JsonResponse(
             {
                 "ok": False,
-                "error": (
-                    "Pause the batch before restarting a project."
-                ),
+                "error": "Verify the existing Smartsheet submission before restarting.",
             },
             status=409,
         )
 
-    # Una confirmación real del navegador significa que Smartsheet
-    # ya recibió el envío, aunque el estado esté desactualizado.
-    if submission.browser_confirmation_received:
+    if finished_with_errors and (
+        batch.current_submission_id is not None
+        or submission.status != ClientSubmission.Status.FAILED
+        or not submission.validation_ok
+    ):
         return JsonResponse(
-            {
-                "ok": False,
-                "error": (
-                    "Smartsheet has already confirmed this submission. "
-                    "Restart flow is not allowed."
-                ),
-            },
+            {"ok": False, "error": "Only a validated failed project can reopen this batch."},
             status=409,
         )
 
@@ -2696,39 +2687,17 @@ def submission_restart_flow(
             status=409,
         )
 
-    # --------------------------------------------------------
-    # Verificar que no exista OTRO proyecto del mismo Batch
-    # ejecutándose actualmente.
-    #
-    # IMPORTANTE:
-    # Aquí usamos directamente los valores almacenados en DB.
-    #
-    # En ClientSubmission.Status no existe el miembro Python:
-    #
-    #   PREPARING_CLIENT_SUBMISSION
-    #
-    # aunque el valor real en base de datos sí es:
-    #
-    #   preparing_client_submission
-    #
-    # Usar los valores reales evita depender de los nombres
-    # internos del TextChoices.
-    #
-    # El proyecto que estamos reiniciando se excluye de esta
-    # comprobación porque precisamente queremos recuperar
-    # ese flujo.
-    # --------------------------------------------------------
-
     active_submission_statuses = {
-        "preparing_client_submission",
-        "submitting_to_client",
-        "awaiting_email_confirmation",
+        ClientSubmission.Status.PREPARING,
+        ClientSubmission.Status.SUBMITTING,
+        ClientSubmission.Status.AWAITING_EMAIL_CONFIRMATION,
     }
+    if finished_with_errors:
+        active_submission_statuses.update({
+            ClientSubmission.Status.PENDING_CLIENT_SUBMISSION,
+            ClientSubmission.Status.AWAITING_VERIFICATION,
+        })
 
-    # Una verificación pendiente no representa por sí sola
-    # una ejecución activa del worker.
-    # En un lote pausado, otros proyectos pueden permanecer
-    # esperando verificación sin impedir un reinicio individual.
     other_active_submission = (
         ClientSubmission.objects.select_for_update()
         .filter(
@@ -2761,52 +2730,26 @@ def submission_restart_flow(
     previous_submission_status = submission.status
     previous_batch_status = batch.status
 
-    # --------------------------------------------------------
-    # reset_for_retry() es la lógica oficial del modelo.
-    #
-    # Devuelve la submission a:
-    #
-    #   pending_client_submission
-    #
-    # y limpia:
-    # - timestamps de ejecución
-    # - verificación
-    # - browser session
-    # - errores
-    #
-    # No modifica attempt_count.
-    # --------------------------------------------------------
-
     submission.reset_for_retry()
 
-    # --------------------------------------------------------
-    # Reiniciar estado operativo del Batch.
-    #
-    # El worker solamente debe encontrar el Batch nuevamente
-    # como PENDING.
-    # --------------------------------------------------------
-
-    now = timezone.now()
-
-    # Restart flow prepara el proyecto para un nuevo envío.
-    # No inicia automáticamente el procesamiento.
-    batch.status = ClientSubmissionBatch.Status.PAUSED
     batch.current_submission = None
     batch.worker_identifier = ""
-
     batch.finished_at = None
-    batch.last_activity_at = now
-
-    batch.save(
-        update_fields=[
-            "status",
-            "current_submission",
-            "worker_identifier",
-            "finished_at",
-            "last_activity_at",
-            "updated_at",
-        ]
-    )
+    batch.last_activity_at = timezone.now()
+    update_fields = [
+        "current_submission",
+        "worker_identifier",
+        "finished_at",
+        "last_activity_at",
+        "updated_at",
+    ]
+    if finished_with_errors:
+        batch.status = ClientSubmissionBatch.Status.PENDING
+        batch.paused_at = None
+        batch.cancelled_at = None
+        batch.last_error = ""
+        update_fields.extend(["status", "paused_at", "cancelled_at", "last_error"])
+    batch.save(update_fields=update_fields)
 
     return JsonResponse(
         {
